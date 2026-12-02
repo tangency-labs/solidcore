@@ -311,6 +311,9 @@ pub struct FilletCorner {
     /// Such a cap has an edge for each piece, four or five in all
     /// ([`FilletCorner::turned_back_cap`]).
     pub(crate) turned_back_arcs: [Option<EdgeId>; 2],
+    /// Not upstream: whether a mixed same-convexity `OnExtendEdge` cap was split across a
+    /// rollover crease boundary into four edges ([`FilletCorner::wide_cap`]).
+    pub(crate) rolled_extend_cap: bool,
     /// Not upstream (#10876): the corner is made by the second pass of the blend corner's
     /// Roll-over ([`crate::blend::blend_corner::rollover`]), the concave chain's: a rail end
     /// is looked for across the cliff's tangent seam as well. Set only on the second pass's corner
@@ -624,13 +627,15 @@ impl FilletCorner {
     }
 
     /// Not upstream: an Nx1 cap of more than three edges, built as an end patch: a
-    /// turned-back cap ([`FilletCorner::turned_back_cap`]) or a cap across the cliff's tangent
-    /// seam ([`FilletCorner::seam_cap`], four edges, two faces), or an end whose
-    /// cap boundary is split where its rolled support changes across a G1 seam.
+    /// turned-back cap ([`FilletCorner::turned_back_cap`]), a cap across the cliff's tangent
+    /// seam ([`FilletCorner::seam_cap`], four edges, two faces), an end whose cap boundary is
+    /// split where its rolled support changes across a G1 seam, or a rollover-split cap
+    /// ([`FilletCorner::rolled_extend_cap`], four edges).
     pub(crate) fn wide_cap(&self) -> bool {
         self.turned_back_cap()
             || self.seam_cap.is_some()
             || (self.is_end_on_end_face() && self.edges.len() > 3)
+            || self.rolled_extend_cap
     }
 
     /// A seam cap or a wide end cap requires its end patch. If the end surface
@@ -705,6 +710,7 @@ impl FilletCorner {
             tight_corner: None,
             end_cap: None,
             turned_back_arcs: [None, None],
+            rolled_extend_cap: false,
             roll_over: false,
             seam_short_of_rails: None,
             seam_cap: None,
