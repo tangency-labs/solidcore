@@ -176,6 +176,9 @@ struct Inputs {
     /// one, where a concave chamfer keeps the cliff edge and ends flush with the wall continued
     /// (docs/generic-blend.md §3.4).
     chamfer: bool,
+    /// A variable-radius round: rolls over smooth far edges only, reading its radius per
+    /// section from the solver's updated offset surfaces.
+    variable: bool,
 }
 
 impl FilletSession<'_> {
@@ -231,14 +234,18 @@ impl FilletSession<'_> {
             .iter()
             .map(|own| {
                 own.as_ref().map(|own| {
-                    tangent_rollover_supports(
-                        k,
-                        &mut *self.objects.target,
-                        own.edge,
-                        own.faces,
-                        own.offsets,
-                        own.tangency,
-                    )
+                    if own.variable {
+                        Ok(None)
+                    } else {
+                        tangent_rollover_supports(
+                            k,
+                            &mut *self.objects.target,
+                            own.edge,
+                            own.faces,
+                            own.offsets,
+                            own.tangency,
+                        )
+                    }
                 })
             })
             .collect();
@@ -288,6 +295,7 @@ impl FilletSession<'_> {
             // edge it does not decide) goes to its sections only by a sharp far edge
             let sharp = !self.executive.classify_only
                 && !inputs.chamfer
+                && !inputs.variable
                 && (lone || apart != Apart::No)
                 && match &closed {
                     Some(r) => r.iter().all(Option::is_none),
@@ -488,7 +496,11 @@ impl FilletSession<'_> {
             section,
             Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
         );
-        if !matches!(object, SolverObject::ConstantRadius(_)) || !rolls {
+        if !matches!(
+            object,
+            SolverObject::ConstantRadius(_) | SolverObject::VariableRadius(_)
+        ) || !rolls
+        {
             return Ok(None);
         }
         let tangency = base.tangency_tolerance;
@@ -528,6 +540,7 @@ impl FilletSession<'_> {
             offsets,
             tangency,
             chamfer: section == Some(FilletSurfaceGeneratorType::Linear),
+            variable: matches!(object, SolverObject::VariableRadius(_)),
         }))
     }
 
@@ -659,9 +672,11 @@ fn roll_solver_surface(
 }
 
 /// The ball's sections of `solver` at each of `ts` along `curve`, its filleted edge's curve
-/// (each solved from the one before as its fallback guess), or `None` where one is not found
-/// or is not the ball of radii `offsets` there ([`is_ball_at`], each rail's contact read past
-/// its base's domain where `past_domain` says).
+/// (each solved from the one before as its fallback guess) alongside the solver's signed offset
+/// distances `[d0, d1]` at each station, or `None` where one is not found or is not the ball
+/// of radii `offsets` there ([`is_ball_at`], each rail's contact read past its base's domain where
+/// `past_domain` says).
+#[allow(clippy::type_complexity)]
 fn sections(
     k: &Kernel,
     target: &mut Brep,
@@ -670,8 +685,8 @@ fn sections(
     past_domain: [bool; 2],
     curve: &Curve,
     ts: &[f64],
-) -> Result<Option<Vec<TsectPnt>>> {
-    let mut out: Vec<TsectPnt> = Vec::new();
+) -> Result<Option<Vec<(TsectPnt, [f64; 2])>>> {
+    let mut out: Vec<(TsectPnt, [f64; 2])> = Vec::new();
     for &t in ts {
         k.check_cancelled(OP)?;
         // on the trace's domain, extended past a closed surface's seam, as on main: a proposal
@@ -687,7 +702,7 @@ fn sections(
             solver,
             curve,
             t,
-            out.last(),
+            out.last().map(|(s, _)| s),
             SeamDomain::Extended,
         )?
         else {
@@ -696,7 +711,18 @@ fn sections(
         if !is_ball_at(k, target, solver, offsets, past_domain, curve, t, &section)? {
             return Ok(None);
         }
-        out.push(section);
+        let (Some(slot0), Some(slot1)) = (solver.base().surface(0)?, solver.base().surface(1)?)
+        else {
+            return Ok(None);
+        };
+        let dists = [
+            slot0.surface.offset_distance(),
+            slot1.surface.offset_distance(),
+        ];
+        if !dists[0].is_finite() || !dists[1].is_finite() {
+            return Ok(None);
+        }
+        out.push((section, dists));
     }
     Ok(Some(out))
 }
@@ -704,8 +730,9 @@ fn sections(
 /// Whether `section`, solved by `solver` at `t` along `curve` (its filleted edge's curve), is
 /// the ball there: the two sides' offset points at its contacts (the ball's centre as each
 /// side's offset gives it) agree, the centre lies on the plane through the edge's point square
-/// to the edge, and each contact lies the ball's radius `|offsets[rail]|` from the centre, all
-/// within the solver's fit tolerance (at least the body's). A solve can stop where the faces'
+/// to the edge, and each contact lies the ball's radius `|offsets[rail]|` (or the solver's
+/// current offset distance when `solver` is [`SolverObject::VariableRadius`]) from the centre,
+/// all within the solver's fit tolerance (at least the body's). A solve can stop where the faces'
 /// offsets, extended as the trace extends them, are no longer the offsets by the ball (a side
 /// round about as wide as the ball, as on #2652's twisted disc); the section it returns then
 /// misses the plane and the radius, and nothing is judged from it.
@@ -739,6 +766,7 @@ pub(super) fn is_ball_at(
     if !tol.is_finite() {
         return Ok(false);
     }
+    let variable = matches!(solver, SolverObject::VariableRadius(_));
     let mut centres = [Point3::default(); 2];
     for (rail, centre) in centres.iter_mut().enumerate() {
         let uv = section.uv_pos(side_of(rail));
@@ -751,8 +779,12 @@ pub(super) fn is_ball_at(
             uv,
             past_domain.get(rail) == Some(&true),
         )?;
+        let radius = if variable {
+            slot.surface.offset_distance().abs()
+        } else {
+            offsets.get(rail).map_or(f64::NAN, |o| o.abs())
+        };
         *centre = crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
-        let radius = offsets.get(rail).map_or(f64::NAN, |o| o.abs());
         let miss = ((*centre - contact).length() - radius).abs();
         if miss.is_nan() || miss > tol {
             return Ok(false);
@@ -874,7 +906,7 @@ fn rolled_end_unbuilt(
     let Some(ends) = ends else {
         return Ok(None);
     };
-    if inputs.chamfer {
+    if inputs.chamfer || inputs.variable {
         return Ok(None);
     }
     let own = inputs.offsets.iter().fold(0.0_f64, |m, d| m.max(d.abs()));
@@ -990,6 +1022,7 @@ fn rolled_end_unbuilt(
             offsets: inputs.offsets.map(|d| d * (mid / own)),
             tangency: inputs.tangency,
             chamfer: inputs.chamfer,
+            variable: inputs.variable,
         };
         let off = probe(sides_wholly_off(k, target, solver, &trial, false));
         *solver.base_mut() = saved.clone();
@@ -1201,8 +1234,8 @@ fn sides_wholly_off(
                 continue;
             };
             if !tangent {
-                // a chamfer rolls over smooth edges only (`Inputs::chamfer`)
-                if inputs.chamfer {
+                // a chamfer or variable round rolls over smooth edges only
+                if inputs.chamfer || inputs.variable {
                     continue;
                 }
                 let copy = copy_of(&mut copy, target)?;
@@ -1524,7 +1557,7 @@ fn carried_rolled(
     } else {
         inputs.tangency
     };
-    for section in &rolled {
+    for (section, _) in &rolled {
         for (rail, rollover) in rollovers.iter().enumerate() {
             let Some(rollover) = rollover else {
                 continue;
@@ -1588,27 +1621,147 @@ fn carried_rolled(
         }
     }
     // the face beyond's offset by the ball, proved not to fold over the whole face
-    let Some(first) = rolled.first() else {
+    let Some((first, _)) = rolled.first() else {
         return Ok(false);
     };
     for (rail, rollover) in rollovers.iter().enumerate() {
         let (Some(rollover), Some(&offset)) = (rollover, inputs.offsets.get(rail)) else {
             continue;
         };
-        let offset_beyond = if rollover.opposite_normals {
-            -offset
-        } else {
-            offset
-        };
         if rollover.onto_edge {
             continue;
         }
         let uv = first.uv_pos(side_of(rail));
-        if !offset_proved_regular(k, target, rollover.face, offset_beyond, uv)? {
-            return Ok(false);
+        if inputs.variable {
+            let Some((d_min, d_max)) = variable_offset_extrema(solver, rail, &rolled)? else {
+                return Ok(false);
+            };
+            // `A(d) = x * I - d * II` in `unfolded_on` is affine in `d` and the cone of
+            // symmetric positive definite 2x2 matrices is convex, so proving regularity at
+            // both `d_min` and `d_max` certifies every offset `d` in `[d_min, d_max]`.
+            if !offset_proved_regular(k, target, rollover.face, d_min, uv)? {
+                return Ok(false);
+            }
+            if (d_max - d_min).abs() > 0.0
+                && !offset_proved_regular(k, target, rollover.face, d_max, uv)?
+            {
+                return Ok(false);
+            }
+        } else {
+            let offset_beyond = if rollover.opposite_normals {
+                -offset
+            } else {
+                offset
+            };
+            if !offset_proved_regular(k, target, rollover.face, offset_beyond, uv)? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
+}
+
+/// Certified `[r_min, r_max]` range of a variable-radius law over the solver's edge interval,
+/// or `None` when the law is unset, non-finite, or extrapolated past its B-spline domain.
+fn variable_radius_bounds(
+    vr: &crate::blend::fillet_standard_solver::p1::VariableRadiusFs,
+) -> Result<Option<(f64, f64)>> {
+    use crate::blend::fillet_executive::FilletLawKind;
+    use crate::nurbs::b_spline_curve::ControlPointForm;
+
+    match &vr.law.kind {
+        FilletLawKind::Base => Ok(None),
+        FilletLawKind::Linear {
+            start_radius,
+            end_radius,
+        } => {
+            if !start_radius.is_finite() || !end_radius.is_finite() {
+                return Ok(None);
+            }
+            Ok(Some((
+                start_radius.min(*end_radius),
+                start_radius.max(*end_radius),
+            )))
+        }
+        FilletLawKind::BSpline {
+            law_curve,
+            extended_law: _,
+        } => {
+            let ivl = law_curve.natural_interval();
+            let map = vr.law.edge_map;
+            let snap = EFF_ZERO * (1.0 + ivl.min().abs() + ivl.max().abs());
+            if ![ivl.min(), ivl.max(), map.min(), map.max()]
+                .iter()
+                .all(|v| v.is_finite())
+                || map.min() + snap <= ivl.min()
+                || map.max() - snap >= ivl.max()
+            {
+                return Ok(None);
+            }
+            let count = law_curve.control_points()?.len();
+            if count == 0 {
+                return Ok(None);
+            }
+            let rational = law_curve.is_rational()?;
+            let form = if rational {
+                ControlPointForm::EuclideanRational
+            } else {
+                ControlPointForm::NonRational
+            };
+            let mut r_min = f64::INFINITY;
+            let mut r_max = f64::NEG_INFINITY;
+            for i in 0..count {
+                let (pt, w) = law_curve.control_point(form, i)?;
+                if !pt.x.is_finite() || (rational && (!w.is_finite() || w <= 0.0)) {
+                    return Ok(None);
+                }
+                r_min = r_min.min(pt.x);
+                r_max = r_max.max(pt.x);
+            }
+            Ok(Some((r_min, r_max)))
+        }
+    }
+}
+
+/// Signed offset extrema `[d_min, d_max]` on `rail` across all sampled rollover sections and the
+/// solver's full radius law bounds, or `None` if sampled offsets are missing, zero, non-finite, or
+/// change sign.
+fn variable_offset_extrema(
+    solver: &SolverObject,
+    rail: usize,
+    sampled: &[(TsectPnt, [f64; 2])],
+) -> Result<Option<(f64, f64)>> {
+    let SolverObject::VariableRadius(vr) = solver else {
+        return Ok(None);
+    };
+    let Some((r_min, r_max)) = variable_radius_bounds(vr)? else {
+        return Ok(None);
+    };
+    let mut sign: Option<f64> = None;
+    let mut d_min = f64::INFINITY;
+    let mut d_max = f64::NEG_INFINITY;
+    for (_, dists) in sampled {
+        let Some(&d) = dists.get(rail) else {
+            return Ok(None);
+        };
+        if !d.is_finite() || d == 0.0 {
+            return Ok(None);
+        }
+        let s = d.signum();
+        match sign {
+            None => sign = Some(s),
+            Some(prev) if prev != s => return Ok(None),
+            Some(_) => {}
+        }
+        d_min = d_min.min(d);
+        d_max = d_max.max(d);
+    }
+    let Some(s) = sign else {
+        return Ok(None);
+    };
+    d_min = d_min.min(s * r_min).min(s * r_max);
+    d_max = d_max.max(s * r_min).max(s * r_max);
+    Ok(Some((d_min, d_max)))
 }
 
 /// The most boxes [`nurb_offset_unfolded`] encloses for one face.
@@ -3092,6 +3245,139 @@ mod tests {
         assert_eq!(
             coaxial_ellipse_distance_lower_bound(&shifted, &seam).unwrap(),
             0.0
+        );
+    }
+
+    #[test]
+    fn variable_radius_bounds_covers_linear_and_bspline_laws_and_refuses_extrapolation() {
+        use crate::blend::fillet_executive::{FilletLaw, FilletLawKind};
+        use crate::blend::fillet_standard_solver::p1::{CurveBasedFs, VariableRadiusFs};
+        use crate::geom::extent1d::Extent1d;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let mut vr = VariableRadiusFs {
+            curve_based: CurveBasedFs::new(1e-6, 0.5, 0.03),
+            law: FilletLaw::new(FilletLawKind::Base),
+            law_orientation: false,
+            law_interval: Extent1d::from_min_max(0.0, 1.0),
+        };
+        assert!(variable_radius_bounds(&vr).unwrap().is_none());
+
+        vr.law = FilletLaw::new(FilletLawKind::Linear {
+            start_radius: 4.0,
+            end_radius: 1.5,
+        });
+        assert_eq!(variable_radius_bounds(&vr).unwrap(), Some((1.5, 4.0)));
+
+        // Non-monotone quadratic B-spline law with an interior control point peaking above both ends.
+        let nl = NlCurve::new(
+            vec![
+                CPoint::new(2.0, 0.0, 0.0, NOW),
+                CPoint::new(6.0, 0.5, 0.0, NOW),
+                CPoint::new(3.0, 1.0, 0.0, NOW),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let bsc = crate::nurbs::b_spline_curve::BSplineCurve::from_nurb(nl, 3, false);
+        vr.law = FilletLaw::new(FilletLawKind::BSpline {
+            law_curve: bsc.clone(),
+            extended_law: None,
+        });
+        assert_eq!(variable_radius_bounds(&vr).unwrap(), Some((2.0, 6.0)));
+
+        // `edge_map` overshoot inside the evaluator's snap band stays accepted; larger overshoots refuse.
+        let ivl = bsc.natural_interval();
+        let snap = EFF_ZERO * (1.0 + ivl.min().abs() + ivl.max().abs());
+        vr.law.edge_map = Extent1d::from_min_max(-0.5 * snap, 1.0 + 0.5 * snap);
+        assert_eq!(variable_radius_bounds(&vr).unwrap(), Some((2.0, 6.0)));
+
+        vr.law.edge_map = Extent1d::from_min_max(0.0, 1.0 + 1e-9);
+        assert!(variable_radius_bounds(&vr).unwrap().is_none());
+
+        // Cached `extended_law` from an earlier out-of-domain evaluation does not change an
+        // in-domain law's bounds.
+        vr.law = FilletLaw::new(FilletLawKind::BSpline {
+            law_curve: bsc.clone(),
+            extended_law: Some(bsc),
+        });
+        assert_eq!(variable_radius_bounds(&vr).unwrap(), Some((2.0, 6.0)));
+
+        vr.law.edge_map = Extent1d::from_min_max(0.0, 1.5);
+        assert!(variable_radius_bounds(&vr).unwrap().is_none());
+    }
+
+    #[test]
+    fn variable_offset_extrema_catches_folding_end_when_other_end_passes() {
+        use crate::blend::fillet_executive::{FilletLaw, FilletLawKind};
+        use crate::blend::fillet_standard_solver::p1::{CurveBasedFs, VariableRadiusFs};
+        use crate::geom::extent1d::Extent1d;
+
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            5.0,
+            10.0,
+        )
+        .unwrap();
+        let face = b
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    crate::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .unwrap();
+        let domain = crate::topology::face::p2::uv_domain(&b, face).unwrap();
+        let at = Point2::new(
+            0.5 * (domain.min.x + domain.max.x),
+            0.5 * (domain.min.y + domain.max.y),
+        );
+        let surface = crate::topology::face::p2::surface(&b, face)
+            .unwrap()
+            .unwrap();
+        let p = surface.evaluate_point(&k, at).unwrap();
+        let n = surface
+            .evaluate_normal(
+                &k,
+                at,
+                crate::nurbs::knots::Side::Left,
+                crate::nurbs::knots::Side::Left,
+            )
+            .unwrap();
+        let inward = if p.x * n.x + p.y * n.y > 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+
+        // Variable law tapering from 6.0 (folds R = 5 cylinder) down to 2.0 (unfolded alone).
+        let solver = SolverObject::VariableRadius(Box::new(VariableRadiusFs {
+            curve_based: CurveBasedFs::new(1e-6, 0.5, 0.03),
+            law: FilletLaw::new(FilletLawKind::Linear {
+                start_radius: 6.0,
+                end_radius: 2.0,
+            }),
+            law_orientation: false,
+            law_interval: Extent1d::from_min_max(0.0, 1.0),
+        }));
+        let sampled = vec![(TsectPnt::default(), [2.0 * inward, 2.0 * inward])];
+        let (d_min, d_max) = variable_offset_extrema(&solver, 0, &sampled)
+            .unwrap()
+            .unwrap();
+        let both_regular = offset_proved_regular(&k, &b, face, d_min, at).unwrap()
+            && offset_proved_regular(&k, &b, face, d_max, at).unwrap();
+        assert!(
+            !both_regular,
+            "tapering law [6.0 -> 2.0] must fail fold check on R = 5 cylinder despite 2.0 passing alone"
         );
     }
 }
