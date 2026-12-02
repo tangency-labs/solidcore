@@ -2357,21 +2357,40 @@ impl FilletBrep {
         // chord, so its surface holds the whole edge.
         let ends = [self.vertex_point(start_fv)?, self.vertex_point(end_fv)?];
         let chord = ends[1].distance(ends[0]);
-        let mut surfaces: Vec<(FaceId, Option<Surface>)> = Vec::with_capacity(2);
+        let mut surfaces: Vec<(FaceId, Option<(Surface, f64)>)> = Vec::with_capacity(2);
+        let certified_surf_bound = |s: &Surface| -> f64 {
+            if let Some(def) = s.procedural_definition() {
+                def.bound()
+            } else if s.net_is_fitted() || s.kept_sweep().is_some() {
+                f64::INFINITY
+            } else {
+                0.0
+            }
+        };
         for &f in faces.iter().take(2) {
             let surf = match extended_surface(the_corner, f)? {
-                Some(s) => Some(s),
+                Some(s) => {
+                    let b = certified_surf_bound(&s);
+                    Some((s, b))
+                }
                 None => match target.face(f)?.surface.as_ref() {
-                    Some(own) if !holds(k, own, &ends, tol)? => Some(exact_surface(
-                        &own.extended_sides(
+                    Some(own) if !holds(k, own, &ends, tol)? => {
+                        let ext = own.extended_sides(
                             k,
                             &crate::surface::side::BoxSide::ALL,
                             crate::surface::extend::Continuity::Natural,
                             2.0 * chord,
-                        )?
-                        .surface,
-                    )?),
-                    own => own.map(exact_surface).transpose()?,
+                        )?;
+                        let b = certified_surf_bound(&ext.surface);
+                        Some((exact_surface(&ext.surface)?, b))
+                    }
+                    own => match own {
+                        Some(s) => {
+                            let b = certified_surf_bound(s);
+                            Some((exact_surface(s)?, b))
+                        }
+                        None => None,
+                    },
                 },
             };
             surfaces.push((f, surf));
@@ -2381,10 +2400,10 @@ impl FilletBrep {
         let angle_tol = 2.0 * PI / 180.0;
         // SM_CAST_PTR(SmBSplineSurface, pSurf): a kind without a B-spline form is one the
         // intersection is not built on, a face of the body's (`faces` holds two)
-        let b_spline_surface = |i: usize| -> Result<Surface> {
+        let b_spline_surface = |i: usize| -> Result<(Surface, f64)> {
             match surfaces.get(i) {
-                Some((_, Some(s))) if is_b_spline_surface(s) => Ok(s.clone()),
-                Some((face, Some(s))) => Err(Failure::new(
+                Some((_, Some((s, b)))) if is_b_spline_surface(s) => Ok((s.clone(), *b)),
+                Some((face, Some((s, _)))) => Err(Failure::new(
                     OP_EXT_EDGE,
                     BlendFailure::SurfaceKindNotBuilt {
                         face: *face,
@@ -2397,14 +2416,15 @@ impl FilletBrep {
                 _ => Err(broken_link(OP_EXT_EDGE, EXTENDED_FACE_NO_SURFACE)),
             }
         };
-        let surface1 = b_spline_surface(0)?;
-        let surface2 = b_spline_surface(1)?;
+        let (surface1, bound1) = b_spline_surface(0)?;
+        let (surface2, bound2) = b_spline_surface(1)?;
         // Not upstream (solidcore-native): the cap edge of a rail ending inside the face it
         // rolled onto (`FilletCorner::turned_back_arcs`) runs along the end face's foot edge N
         // on that face, continued back past N's vertex at the rolled-over edge, an end of the
         // cap edge (`SM_FV_ON_VERTEX`): it leaves that vertex against N's own tangent there
         // (`turned_back_arc`).
         let turned_back = the_corner.turned_back_arcs.contains(&Some(e));
+        let ssi_tol = if turned_back { 0.0 } else { 0.5 * tol };
         let curve_3d = if turned_back {
             let mut leaving = None;
             for (fv, far_at_start) in [(start_fv, true), (end_fv, false)] {
@@ -2442,14 +2462,25 @@ impl FilletBrep {
                 None,
                 &surface1,
                 &surface2,
-                tol,
+                ssi_tol,
                 angle_tol,
                 false,
                 None,
             )?
             .curve_3d
         };
-        let curve = curve_3d.ok_or_else(|| broken_link(OP_EXT_EDGE, SSI_NO_CURVE))?;
+        let mut curve = curve_3d.ok_or_else(|| broken_link(OP_EXT_EDGE, SSI_NO_CURVE))?;
+        let brep_tol = self.brep().tolerance();
+        snap_extended_edge_ends(
+            k,
+            &mut curve,
+            [&surface1, &surface2],
+            [bound1, bound2],
+            ends,
+            brep_tol,
+            ssi_tol,
+            tol,
+        )?;
         // both UV curves are deleted
         set_edge_curve(self.brep_mut(), e, Some(curve))?;
         Ok(())
@@ -4296,6 +4327,82 @@ const CLIFF_SIDE_NO_SURFACE: &str = "the cliff rail's side (the other fillet geo
 const NO_DROPPED_VECTOR: &str = "the drop of one vector into the surface's UV space succeeded \
      but returned no vector, though it returns one per vector given";
 
+/// Snaps an endpoint of a B-spline `OnExtendEdge` curve onto its vertex when the trimmed
+/// intersection curve missed by more than `brep_tol`, only if the moved end span is certified
+/// within `tol` of both support surfaces; otherwise refuses with
+/// [`crate::error::blend::CornerStep::ExtendedEdgeEndOffSurface`].
+#[allow(clippy::too_many_arguments)]
+fn snap_extended_edge_ends(
+    k: &Kernel,
+    curve: &mut Curve,
+    surfaces: [&Surface; 2],
+    bounds: [f64; 2],
+    ends: [Point3; 2],
+    brep_tol: f64,
+    ssi_tol: f64,
+    tol: f64,
+) -> Result<()> {
+    use crate::error::blend::CornerStep;
+    use crate::nurbs::math::{gamma, NOW};
+
+    let CurveKind::BSpline(bsc) = curve.kind_mut() else {
+        return Ok(());
+    };
+    let [start_pt, end_pt] = ends;
+    let ivl = bsc.natural_interval();
+    let refuse = || {
+        Failure::new(
+            OP_EXT_EDGE,
+            BlendFailure::CornerUnbuildable(CornerStep::ExtendedEdgeEndOffSurface),
+        )
+        .into_error()
+    };
+    for (is_start, param, target_pt) in [(true, ivl.min(), start_pt), (false, ivl.max(), end_pt)] {
+        let cur_pt = bsc.evaluate_point(param)?;
+        let dist = cur_pt.distance(target_pt);
+        if dist <= brep_tol {
+            continue;
+        }
+        // Moving one endpoint control point of a clamped B-spline with positive weights shifts
+        // `C(t)` by `R_end(t) * Δ` (`0 <= R_end(t) <= 1`), so the whole end span stays within
+        // `dist` of the unmoved intersection curve. Together with `ssi_tol` and `surf_bound`,
+        // `certified_max` encloses the moved span's distance to each support surface `S_i`.
+        let Ok(nurb) = bsc.get_or_create_gw_nurb() else {
+            return Err(refuse());
+        };
+        let degree = nurb.degree();
+        let knots = nurb.knots();
+        let end_knot = if is_start { ivl.min() } else { ivl.max() };
+        let mult = if is_start {
+            knots.iter().take_while(|&&t| t == end_knot).count()
+        } else {
+            knots.iter().rev().take_while(|&&t| t == end_knot).count()
+        };
+        let clamped = mult > degree;
+        let positive_weights = nurb
+            .cpts()
+            .iter()
+            .all(|cp| cp.w == NOW || (cp.w.is_finite() && cp.w > 0.0));
+        let valid_bounds = bounds.iter().all(|b| b.is_finite() && *b >= 0.0)
+            && ssi_tol.is_finite()
+            && ssi_tol >= 0.0;
+        if !clamped || !positive_weights || !valid_bounds || !dist.is_finite() {
+            return Err(refuse());
+        }
+        let surf_bound = bounds[0].max(bounds[1]);
+        let certified_max = (ssi_tol + dist + surf_bound) * (1.0 + gamma(4));
+        if !certified_max.is_finite()
+            || certified_max > tol
+            || !holds(k, surfaces[0], &[target_pt], tol)?
+            || !holds(k, surfaces[1], &[target_pt], tol)?
+        {
+            return Err(refuse());
+        }
+        bsc.edit_end_point(target_pt, is_start, None)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5107,5 +5214,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn snap_extended_edge_ends_respects_tol_bounds() {
+        use crate::error::blend::CornerStep;
+
+        let k = kernel();
+        let dom = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        // Curve runs along x in [0, 2], y = 0, z = 0; two planes meet along z = 0 (y = 0 and z = 0).
+        let s1 = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        let s2 = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        let brep_tol = 1e-5;
+        let tol = 1e-4;
+        let ssi_tol = 0.5 * tol;
+
+        let mut c = polyline_rail();
+        let p0_orig = Point3::new(0.0, 0.0, 0.0);
+
+        // Within brep_tol -> unchanged; between brep_tol and certified budget on both planes -> snapped.
+        let near = Point3::new(0.0, 5e-6, 0.0);
+        let certified_gap = Point3::new(2.0 + 3e-5, 0.0, 0.0);
+        snap_extended_edge_ends(
+            &k,
+            &mut c,
+            [&s1, &s2],
+            [0.0, 0.0],
+            [near, certified_gap],
+            brep_tol,
+            ssi_tol,
+            tol,
+        )
+        .unwrap();
+        let ivl = c.natural_interval();
+        assert_eq!(c.evaluate_point(&k, ivl.min()).unwrap(), p0_orig);
+        assert!(
+            c.evaluate_point(&k, ivl.max())
+                .unwrap()
+                .distance(certified_gap)
+                <= 1e-12
+        );
+
+        // Gap exceeding certified budget -> refused (unmodified).
+        let before = c.evaluate_point(&k, ivl.max()).unwrap();
+        let too_far = Point3::new(2.0 + 2e-4, 0.0, 0.0);
+        let err = snap_extended_edge_ends(
+            &k,
+            &mut c,
+            [&s1, &s2],
+            [0.0, 0.0],
+            [p0_orig, too_far],
+            brep_tol,
+            ssi_tol,
+            tol,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::CornerUnbuildable(
+                CornerStep::ExtendedEdgeEndOffSurface
+            ))
+        );
+        assert_eq!(c.evaluate_point(&k, ivl.max()).unwrap(), before);
+
+        // Nonzero surface bound pushing `ssi_tol + dist + bound > tol` -> refused.
+        let err = snap_extended_edge_ends(
+            &k,
+            &mut c,
+            [&s1, &s2],
+            [0.0, 4e-5],
+            [p0_orig, Point3::new(2.0 - 2e-5, 0.0, 0.0)],
+            brep_tol,
+            ssi_tol,
+            tol,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::CornerUnbuildable(
+                CornerStep::ExtendedEdgeEndOffSurface
+            ))
+        );
+
+        // Target point off one support surface even when within displacement budget -> refused.
+        let off_plane = Point3::new(2.0, 5e-4, 0.0);
+        let mut c2 = polyline_rail();
+        let err = snap_extended_edge_ends(
+            &k,
+            &mut c2,
+            [&s1, &s2],
+            [0.0, 0.0],
+            [p0_orig, off_plane],
+            brep_tol,
+            ssi_tol,
+            tol,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::CornerUnbuildable(
+                CornerStep::ExtendedEdgeEndOffSurface
+            ))
+        );
     }
 }

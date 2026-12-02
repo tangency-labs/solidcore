@@ -364,6 +364,9 @@ pub enum CornerStep {
     /// A side face of an End at a smooth vertex does not meet the cap's plane between the
     /// cap edge's ends. Not found.
     EndSideFaceMissesCap,
+    /// Snapping an extended cap edge endpoint onto its vertex cannot be certified within the
+    /// edge's tolerance of both support surfaces. Not within tolerance.
+    ExtendedEdgeEndOffSurface,
     /// An open setback corner's two rails meet the fill's end section along parallel
     /// directions, so its springs have no crossing. Degenerate.
     OpenSetbackRailsParallel,
@@ -507,6 +510,7 @@ impl CornerStep {
             Self::EndRailNotPastSideEdge => ErrorKind::NotWithinTolerance,
             Self::EndSideEdgeChainBroken => ErrorKind::NotFound,
             Self::EndSideFaceMissesCap => ErrorKind::NotFound,
+            Self::ExtendedEdgeEndOffSurface => ErrorKind::NotWithinTolerance,
             Self::OpenSetbackRailsParallel => ErrorKind::Degenerate,
             Self::RailSquareToEdge => ErrorKind::Degenerate,
             Self::RoundEndCurvatureUnbounded => ErrorKind::NotFound,
@@ -575,6 +579,7 @@ impl CornerStep {
             Self::EndRailNotPastSideEdge => "the End's rail at the round's radius does not run past its side edge's far end",
             Self::EndSideEdgeChainBroken => "the End's side edge chain has no continuation towards the corner's vertex",
             Self::EndSideFaceMissesCap => "a side face of the End does not meet the cap's plane between the cap edge's ends",
+            Self::ExtendedEdgeEndOffSurface => "snapping an extended cap edge end onto its vertex is not certified within the edge tolerance of both support surfaces",
             Self::OpenSetbackRailsParallel => "an open setback corner's rails meet the fill's end section along parallel directions",
             Self::RailSquareToEdge => "a setback round's rail is square to its edge at the end section",
             Self::RoundEndCurvatureUnbounded => "a round's least normal curvature along its end section has no certified lower bound",
