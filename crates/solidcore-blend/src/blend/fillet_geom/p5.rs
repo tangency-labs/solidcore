@@ -2319,7 +2319,9 @@ impl FilletBrep {
             )?
             .curve_3d
         };
-        let curve = curve_3d.ok_or_else(|| broken_link(OP_EXT_EDGE, SSI_NO_CURVE))?;
+        let mut curve = curve_3d.ok_or_else(|| broken_link(OP_EXT_EDGE, SSI_NO_CURVE))?;
+        let brep_tol = self.brep().tolerance();
+        snap_extended_edge_ends(&mut curve, ends, brep_tol, tol)?;
         // both UV curves are deleted
         set_edge_curve(self.brep_mut(), e, Some(curve))?;
         Ok(())
@@ -4113,6 +4115,31 @@ const CLIFF_SIDE_NO_SURFACE: &str = "the cliff rail's side (the other fillet geo
 const NO_DROPPED_VECTOR: &str = "the drop of one vector into the surface's UV space succeeded \
      but returned no vector, though it returns one per vector given";
 
+/// Snaps the endpoints of a B-spline `OnExtendEdge` curve onto `ends` when the trimmed
+/// intersection curve missed its fillet vertex by between `brep_tol` and `tol`.
+fn snap_extended_edge_ends(
+    curve: &mut Curve,
+    ends: [Point3; 2],
+    brep_tol: f64,
+    tol: f64,
+) -> Result<()> {
+    let CurveKind::BSpline(bsc) = curve.kind_mut() else {
+        return Ok(());
+    };
+    let [start_pt, end_pt] = ends;
+    let ivl = bsc.natural_interval();
+    // Match `srf_srf_intersection`'s `100.0 * approx_tol` acceptance bound for traced curves.
+    let snap_tol = 100.0 * tol;
+    for (is_start, param, target_pt) in [(true, ivl.min(), start_pt), (false, ivl.max(), end_pt)] {
+        let cur_pt = bsc.evaluate_point(param)?;
+        let dist = cur_pt.distance(target_pt);
+        if dist > brep_tol && dist <= snap_tol {
+            bsc.edit_end_point(target_pt, is_start, None)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4789,5 +4816,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn snap_extended_edge_ends_respects_tol_bounds() {
+        let mut c = polyline_rail();
+        let p0_orig = Point3::new(0.0, 0.0, 0.0);
+        let p1_orig = Point3::new(2.0, 0.0, 0.0);
+        let brep_tol = 1e-5;
+        let tol = 1e-4;
+
+        // Within brep_tol -> unchanged; between brep_tol and 100.0 * tol -> snapped.
+        let near = Point3::new(0.0, 5e-6, 0.0);
+        let mid_gap = Point3::new(2.0, 1.2e-3, 0.0);
+        snap_extended_edge_ends(&mut c, [near, mid_gap], brep_tol, tol).unwrap();
+        let ivl = c.natural_interval();
+        let k = kernel();
+        assert_eq!(c.evaluate_point(&k, ivl.min()).unwrap(), p0_orig);
+        assert!(c.evaluate_point(&k, ivl.max()).unwrap().distance(mid_gap) <= 1e-12);
+
+        // Beyond 100.0 * tol -> left untouched.
+        let too_far = Point3::new(2.0, 0.05, 0.0);
+        snap_extended_edge_ends(&mut c, [p0_orig, too_far], brep_tol, tol).unwrap();
+        assert!(c.evaluate_point(&k, ivl.max()).unwrap().distance(mid_gap) <= 1e-12);
+        let _ = p1_orig;
     }
 }

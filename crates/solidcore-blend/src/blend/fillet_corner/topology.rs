@@ -829,6 +829,7 @@ impl FilletCorner {
         let mut end_face = None;
         let mut extend_edge = None;
         let mut turned_back = [None, None];
+        let mut rolled_extend_face: [Option<FaceId>; 2] = [None, None];
         let mut turned_back_past = 0.0_f64;
 
         for rail in 0..2 {
@@ -897,6 +898,14 @@ impl FilletCorner {
                 extend_edge = eu1::edge(target, extend)?;
                 if !is_fillet_side_face(target, filleted, face)? {
                     *need(sides.get_mut(rail), "side index")? = radial(target, side)?;
+                }
+                if !tangent {
+                    if let Some(rolled) = solver.rolled_faces.get(solver_rail).copied().flatten() {
+                        let side_face = eu1::face(target, *need(sides.get(rail), "side index")?)?;
+                        if side_face != Some(rolled) {
+                            *need(rolled_extend_face.get_mut(rail), "rail index")? = Some(rolled);
+                        }
+                    }
                 }
             } else {
                 // Not upstream (solidcore-native): a rail rolled onto a face whose foot edge
@@ -979,6 +988,7 @@ impl FilletCorner {
             end_face,
             extend_edge,
             turned_back,
+            rolled_extend_face,
             turned_back_past,
         })
     }
