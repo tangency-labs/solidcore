@@ -1055,6 +1055,108 @@ fn split_rolled_cap(
     Ok([first, second])
 }
 
+/// A processed precomputed fillet vertex on a target boundary `edge_id` at `point`.
+fn make_precomputed_edge_vertex(
+    k: &Kernel,
+    pseudo: &mut FilletBrep,
+    corner: FilletCornerId,
+    edge_id: EdgeId,
+    point: Point3,
+) -> Result<VertexId> {
+    let fs = pseudo.brep_mut().add_unlinked_vertex_record(Vertex {
+        point,
+        tolerance: 0.0,
+        ..Vertex::default()
+    })?;
+    pseudo.insert_fillet_vertex(fs, FilletVertex::new(k, Some(corner)));
+    let record = pseudo.fillet_vertex_mut(fs)?;
+    record.set_point_class(PointClassType::Edge, Some(EntityRef::Edge(edge_id)));
+    record.set_fillet_vertex_type(FilletVertexType::Precomputed);
+    record.set_status(FilStatus::Processed);
+    Ok(fs)
+}
+
+/// Appends an `OnExtendEdge` cap edge to `pseudo` and `edges`.
+fn add_extend_edge(
+    pseudo: &mut FilletBrep,
+    corner: FilletCornerId,
+    edges: &mut Vec<EdgeId>,
+    from: Option<VertexId>,
+    to: Option<VertexId>,
+    original_edge: Option<EdgeId>,
+    original_face: Option<FaceId>,
+) -> Result<EdgeId> {
+    let e = pseudo.make_fillet_edge(from, to, Some(corner))?;
+    let fe = pseudo.fillet_edge_mut(e)?;
+    fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
+    fe.set_original_edge(original_edge);
+    fe.set_original_face(original_face);
+    edges.push(e);
+    Ok(e)
+}
+
+/// Intersects the crease edge(s) shared by `orig_face` and `rolled` against the extended end
+/// surface `ext_surf`, keeping the closest intersection past `vertex` along `extend_edge`'s
+/// outward extension direction.
+#[allow(clippy::too_many_arguments)] // geometry context of the rollover crease split query
+fn find_rollover_crease_split(
+    k: &Kernel,
+    target: &Brep,
+    orig_face: FaceId,
+    rolled: FaceId,
+    extend_edge: EdgeId,
+    vertex: VertexId,
+    ext_surf: &Surface,
+    tol: f64,
+) -> Result<Option<(EdgeId, Point3)>> {
+    let vertex_pt = target.vertex(vertex)?.point;
+    let extend_dir = if edge::start_vertex(target, extend_edge)? == Some(vertex) {
+        -crate::topology::vertex::edge_end_tangent(k, target, extend_edge, true)?
+    } else if edge::end_vertex(target, extend_edge)? == Some(vertex) {
+        crate::topology::vertex::edge_end_tangent(k, target, extend_edge, false)?
+    } else {
+        return Ok(None);
+    };
+    let mut best: Option<(EdgeId, Point3, f64)> = None;
+    for t in crate::topology::face::p4::edges(target, orig_face, None, false, None)? {
+        if !edge::faces(target, t, None)?.contains(&rolled) {
+            continue;
+        }
+        let Some(curve) = target.edge(t)?.curve.as_ref() else {
+            continue;
+        };
+        let mut trimmed = curve.clone();
+        let mut ivl = edge::interval(target, t)?;
+        trimmed.trim(
+            k,
+            &mut ivl,
+            crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+        )?;
+        let hits = match crate::intersect::api_intersectors::intersect_curve_surface(
+            k, &trimmed, ext_surf,
+        ) {
+            Ok(h) => h,
+            Err(e)
+                if e.intersect_failure()
+                    == Some(&crate::error::intersect::IntersectFailure::NoIntersection) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        for &p in &hits.points {
+            let dist = p.distance(vertex_pt);
+            if dist <= tol || (p - vertex_pt).dot(extend_dir) <= 0.0 {
+                continue;
+            }
+            if best.is_none_or(|(_, _, best_d)| dist < best_d) {
+                best = Some((t, p, dist));
+            }
+        }
+    }
+    Ok(best.map(|(t, p, _)| (t, p)))
+}
+
 /// The live objects of the end of `SmFilletNx1Corner::MakeCornerTopology`.
 pub(crate) struct Nx1End<'a> {
     pub k: &'a Kernel,
@@ -1082,6 +1184,9 @@ pub(crate) struct Nx1End<'a> {
     /// Not upstream: each rail rolled onto a face whose foot edge turns back at the rolled-over
     /// edge's vertex ([`TurnedBack`]); `None` for every other rail.
     pub turned_back: [Option<TurnedBack>; 2],
+    /// Not upstream: for a mixed same-convexity rail that rolled over a crease edge onto
+    /// `rolled`, the rolled-onto face so an `OnExtendEdge` cap can be split at that crease.
+    pub rolled_extend_face: [Option<FaceId>; 2],
     /// Largest distance past its side edge's far vertex reached by a [`TurnedBack`] rail from
     /// [`rail_passes_side_edge_end`] (`0.0` when none).
     pub turned_back_past: f64,
@@ -1346,6 +1451,7 @@ impl FilletCorner {
             mut end_face,
             mut extend_edge,
             turned_back,
+            rolled_extend_face,
             turned_back_past,
         } = env;
 
@@ -1646,10 +1752,47 @@ impl FilletCorner {
             let (v0, v1, v2) = (v(0)?, v(1)?, v(2)?);
 
             let rib_index = self.edges.len().saturating_sub(1);
+            // Not upstream: a rail rolled over a crease edge onto `rolled` whose cap edge is
+            // `OnExtendEdge` is split at the crease edge shared with the side face, so the
+            // piece to the rail end intersects `[rolled, end_face]` cleanly.
+            let mut rolled_split: [Option<(EdgeId, Point3, FaceId)>; 2] = [None, None];
+            for rail in 0..2 {
+                let tb_none = turned_back.get(rail).copied().flatten().is_none();
+                let not_tan = !tangent_side.get(rail).copied().unwrap_or(false);
+                if tb_none && not_tan {
+                    if let (Some(rolled), Some(ef), Some(ee), Some(side_eu)) = (
+                        rolled_extend_face.get(rail).copied().flatten(),
+                        end_face,
+                        extend_edge,
+                        sides.get(rail).copied(),
+                    ) {
+                        if let Some(orig_face) = eu1::face(target, side_eu)? {
+                            if orig_face != rolled {
+                                if let Some(ext_surf) = extended_surfaces.get(&ef) {
+                                    if let Some((t_edge, p)) = find_rollover_crease_split(
+                                        k,
+                                        target,
+                                        orig_face,
+                                        rolled,
+                                        ee,
+                                        vertex,
+                                        ext_surf,
+                                        self.approx_tol_3d,
+                                    )? {
+                                        *need(rolled_split.get_mut(rail), "rail index")? =
+                                            Some((t_edge, p, rolled));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // Not upstream: a rail rolled onto a face whose foot edge turns back at the rolled-over
             // edge's vertex ends inside that face; the cap's edge from it runs along the foot
             // edge's continuation to that vertex, then along the side edge (`TurnedBack`)
             self.turned_back_arcs = [None, None];
+            self.rolled_extend_cap = false;
             let cap_splits = if let Some(end) = end_face {
                 [
                     if turned_back[0].is_none() {
@@ -1674,12 +1817,15 @@ impl FilletCorner {
             } else if let Some(tb) = turned_back[1] {
                 let f = turned_back_vertex(k, pseudo, corner, tb)?;
                 self.vertices.push(f);
-                let arc = pseudo.make_fillet_edge(Some(v1), Some(f), Some(corner))?;
-                let fe = pseudo.fillet_edge_mut(arc)?;
-                fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
-                fe.set_original_edge(Some(tb.edge));
-                fe.set_original_face(Some(tb.face));
-                self.edges.push(arc);
+                let arc = add_extend_edge(
+                    pseudo,
+                    corner,
+                    &mut self.edges,
+                    Some(v1),
+                    Some(f),
+                    Some(tb.edge),
+                    Some(tb.face),
+                )?;
                 *need(self.turned_back_arcs.get_mut(1), "rail index")? = Some(arc);
                 let line = pseudo.make_fillet_edge(Some(f), Some(v2), Some(corner))?;
                 pseudo
@@ -1694,6 +1840,33 @@ impl FilletCorner {
                 pseudo.fillet_edge_mut(line)?.set_original_face(face1);
                 self.edges.push(line);
                 line
+            } else if let (Some((t_edge, p_crease, rolled)), true) = (
+                rolled_split[1],
+                pseudo.fillet_vertex(v1)?.fillet_vertex_type()
+                    == FilletVertexType::RailXExtendedEdgeuse,
+            ) {
+                self.rolled_extend_cap = true;
+                let fs = make_precomputed_edge_vertex(k, pseudo, corner, t_edge, p_crease)?;
+                self.vertices.push(fs);
+                let face1 = eu1::face(target, sides[1])?;
+                add_extend_edge(
+                    pseudo,
+                    corner,
+                    &mut self.edges,
+                    Some(v1),
+                    Some(fs),
+                    extend_edge,
+                    Some(rolled),
+                )?;
+                add_extend_edge(
+                    pseudo,
+                    corner,
+                    &mut self.edges,
+                    Some(fs),
+                    Some(v2),
+                    extend_edge,
+                    face1,
+                )?
             } else {
                 // Add 1st fillet edge from expected rail2/sideEdge2 intersection to origVertex
                 let edge2 = pseudo.make_fillet_edge(Some(v1), Some(v2), Some(corner))?;
@@ -1742,14 +1915,45 @@ impl FilletCorner {
                 let face0 = eu1::face(target, sides[0])?;
                 pseudo.fillet_edge_mut(line)?.set_original_face(face0);
                 self.edges.push(line);
-                let arc = pseudo.make_fillet_edge(Some(f), Some(v0), Some(corner))?;
-                let fe = pseudo.fillet_edge_mut(arc)?;
-                fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
-                fe.set_original_edge(Some(tb.edge));
-                fe.set_original_face(Some(tb.face));
-                self.edges.push(arc);
+                let arc = add_extend_edge(
+                    pseudo,
+                    corner,
+                    &mut self.edges,
+                    Some(f),
+                    Some(v0),
+                    Some(tb.edge),
+                    Some(tb.face),
+                )?;
                 *need(self.turned_back_arcs.get_mut(0), "rail index")? = Some(arc);
                 line
+            } else if let (Some((t_edge, p_crease, rolled)), true) = (
+                rolled_split[0],
+                pseudo.fillet_vertex(v0)?.fillet_vertex_type()
+                    == FilletVertexType::RailXExtendedEdgeuse,
+            ) {
+                self.rolled_extend_cap = true;
+                let fs = make_precomputed_edge_vertex(k, pseudo, corner, t_edge, p_crease)?;
+                self.vertices.push(fs);
+                let face0 = eu1::face(target, sides[0])?;
+                let e_orig = add_extend_edge(
+                    pseudo,
+                    corner,
+                    &mut self.edges,
+                    Some(v2),
+                    Some(fs),
+                    extend_edge,
+                    face0,
+                )?;
+                add_extend_edge(
+                    pseudo,
+                    corner,
+                    &mut self.edges,
+                    Some(fs),
+                    Some(v0),
+                    extend_edge,
+                    Some(rolled),
+                )?;
+                e_orig
             } else {
                 // Add 2nd fillet edge from origVertex to other expected rail1/sideEdge intersection
                 let edge1 = pseudo.make_fillet_edge(Some(v2), Some(v0), Some(corner))?;
@@ -1776,9 +1980,14 @@ impl FilletCorner {
                 edge1
             };
             // The cap's face is oriented at the corner's vertex from the edges before and after
-            // it (`MakeFaceBrep` reads the second and third edges): with a turned-back rail 2,
-            // the loop starts after the end rib.
-            if turned_back[1].is_some() || cap_splits[1].is_some() {
+            // it (`MakeFaceBrep` reads the second and third edges): with a turned-back, seam-split,
+            // or rollover-split rail 2, the loop starts after the end rib.
+            if turned_back[1].is_some()
+                || cap_splits[1].is_some()
+                || (rolled_split[1].is_some()
+                    && pseudo.fillet_vertex(v1)?.fillet_vertex_type()
+                        == FilletVertexType::RailXExtendedEdgeuse)
+            {
                 // the edges from the end rib on, the rib moved to their end
                 let rotated: Vec<EdgeId> = self
                     .edges
@@ -2149,5 +2358,109 @@ mod tests {
                 !turns_back(te, tn)
             }));
         }
+    }
+
+    #[test]
+    fn find_rollover_crease_split_picks_forward_crease_intersection() {
+        let mut k = Kernel::default();
+        let b = prism(
+            &mut k,
+            &[
+                (-20.0, 0.0),
+                (-10.0, 0.0),
+                (0.0, 0.0),
+                (10.0, 4.0),
+                (10.0, 12.0),
+                (-20.0, 12.0),
+            ],
+            10.0,
+        );
+        let v_back = vertex_at(&b, Point3::new(-20.0, 0.0, 10.0));
+        let v_mid = vertex_at(&b, Point3::new(-10.0, 0.0, 10.0));
+        let v_top_crease = vertex_at(&b, Point3::new(0.0, 0.0, 10.0));
+        let v_bot_crease = vertex_at(&b, Point3::new(0.0, 0.0, 0.0));
+        let v_far = vertex_at(&b, Point3::new(10.0, 4.0, 10.0));
+
+        let extend_edge = edge_between(&b, v_back, v_mid);
+        let orig_edge = edge_between(&b, v_mid, v_top_crease);
+        let crease = edge_between(&b, v_top_crease, v_bot_crease);
+        let rolled_edge = edge_between(&b, v_top_crease, v_far);
+
+        let orig_faces = edge::faces(&b, orig_edge, None).unwrap();
+        let crease_faces = edge::faces(&b, crease, None).unwrap();
+        let rolled_faces = edge::faces(&b, rolled_edge, None).unwrap();
+        let orig_face = *orig_faces
+            .iter()
+            .find(|f| crease_faces.contains(f))
+            .unwrap();
+        let rolled = *crease_faces
+            .iter()
+            .find(|&&f| f != orig_face && rolled_faces.contains(&f))
+            .unwrap();
+
+        let v = Vec3::new(10.0, 0.0, -5.0);
+        let x_axis = v / v.length();
+        let dom = crate::geom::extent2d::Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0);
+        let mut plane = crate::surface::plane::Plane::new(
+            Point3::new(-10.0, 0.0, 10.0),
+            x_axis,
+            Vec3::Y,
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &dom,
+        );
+        plane.make_nurb().unwrap();
+        let ext_surf = crate::surface::surface::Surface::from(plane);
+
+        let hit = super::find_rollover_crease_split(
+            &k,
+            &b,
+            orig_face,
+            rolled,
+            extend_edge,
+            v_mid,
+            &ext_surf,
+            1e-5,
+        )
+        .unwrap();
+        let (hit_edge, hit_pt) = hit.expect("forward crease intersection");
+        assert_eq!(hit_edge, crease);
+        assert!(hit_pt.distance(Point3::new(0.0, 0.0, 5.0)) < 1e-9);
+
+        // Extending from v_back goes -x (away from crease), so forward filter ignores it.
+        let behind = super::find_rollover_crease_split(
+            &k,
+            &b,
+            orig_face,
+            rolled,
+            extend_edge,
+            v_back,
+            &ext_surf,
+            1e-5,
+        )
+        .unwrap();
+        assert!(behind.is_none());
+
+        // Plane parallel to the vertical crease (normal +Y at y = 5) yields NoIntersection -> Ok(None).
+        let mut parallel_plane = crate::surface::plane::Plane::new(
+            Point3::new(-10.0, 5.0, 10.0),
+            Vec3::X,
+            Vec3::Z,
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &dom,
+        );
+        parallel_plane.make_nurb().unwrap();
+        let parallel_surf = crate::surface::surface::Surface::from(parallel_plane);
+        let miss = super::find_rollover_crease_split(
+            &k,
+            &b,
+            orig_face,
+            rolled,
+            extend_edge,
+            v_mid,
+            &parallel_surf,
+            1e-5,
+        )
+        .unwrap();
+        assert!(miss.is_none());
     }
 }
