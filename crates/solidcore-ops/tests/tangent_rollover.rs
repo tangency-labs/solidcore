@@ -28,7 +28,7 @@ mod common;
 use std::f64::consts::PI;
 
 use common::edge_at;
-use solidcore_ops::blend::{blend, Blend, Corners};
+use solidcore_ops::blend::{blend, fillet_variable_from, Blend, Corners};
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
@@ -5290,4 +5290,79 @@ fn closed_circular_shoulder_round_rolls_over_narrow_annulus_onto_torus() {
             (got - want).abs()
         );
     }
+}
+
+/// Regression test for variable-radius smooth face-to-face tangent rollover: on the quarter
+/// cylinder (`R = 12`, `H = 10`) whose bottom arc is rounded `8.5` (leaving a `1.5 mm` narrow
+/// cylindrical strip tangent to the `R = 8.5` torus), a variable round ramping `[2.0, 3.0]`
+/// along the open curved top arc exceeds `1.5 mm` everywhere, rolls smoothly onto the torus,
+/// and produces a valid solid whose volume lies strictly between the constant `r = 3.0` and
+/// `r = 2.0` rollovers.
+#[test]
+fn variable_radius_round_rolls_smoothly_over_narrow_band_onto_torus() {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    fixes();
+    let v = Vec2::new;
+    let build_sector = || {
+        let sector = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: v(0.0, 0.0),
+                        b: v(12.0, 0.0),
+                    },
+                    Seg2::Arc {
+                        center: v(0.0, 0.0),
+                        radius: 12.0,
+                        start: 0.0,
+                        sweep: PI / 2.0,
+                    },
+                    Seg2::Line {
+                        a: v(0.0, 12.0),
+                        b: v(0.0, 0.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        let b = extrude_planar_regions(&Plane::XY, &[sector], 0.0, 10.0).unwrap();
+        let mid = 12.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let bottom_arc = edge_at(&b, [mid, mid, 0.0]);
+        blend(
+            &b,
+            Blend::Round,
+            &[bottom_arc],
+            &[8.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let top_arc = edge_at(&b, [mid, mid, 10.0]);
+        (b, top_arc)
+    };
+    let const_vol = |r: f64| {
+        let (b, top_arc) = build_sector();
+        blend(&b, Blend::Round, &[top_arc], &[r], &[], Corners::Filled).unwrap();
+        b.volume(1e-9).unwrap()
+    };
+    let v_lo = const_vol(3.0);
+    let v_hi = const_vol(2.0);
+    let (b, top_arc) = build_sector();
+    fillet_variable_from(
+        &b,
+        top_arc,
+        [12.0, 0.0, 10.0],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[2.0, 3.0],
+    )
+    .unwrap_or_else(|err| panic!("variable rollover failed: {err:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let got = b.volume(1e-9).unwrap();
+    assert!(
+        v_lo < got && got < v_hi,
+        "volume {got} not strictly between r=3.0 ({v_lo}) and r=2.0 ({v_hi})"
+    );
 }
