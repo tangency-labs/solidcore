@@ -5924,7 +5924,7 @@ fn band_rails(
 ) -> Result<(
     Vec<SolverRails>,
     Vec<(EdgeId, [Option<VertexId>; 2])>,
-    Vec<Vec<FaceId>>,
+    Vec<Vec<(FaceId, FaceId)>>,
     f64,
 )> {
     use crate::blend::fillet_geom::p1::FilletGeomType;
@@ -5942,7 +5942,7 @@ fn band_rails(
         )>,
     > = Vec::new();
     let mut edges = Vec::new();
-    let mut rolled_off: Vec<Vec<FaceId>> = Vec::new();
+    let mut rolled_off: Vec<Vec<(FaceId, FaceId)>> = Vec::new();
     let mut tol = 0.0;
     for &solver in solvers {
         let FilletObject::Solver(id) = solver else {
@@ -6088,17 +6088,18 @@ fn band_rails(
             }
         }
         rails.push(own);
-        // the faces a round rolled off: the face of its edge use on each side it rolled onto
+        // the faces a round rolled off and onto: `(off_face, rolled_on_face)` for each
+        // edge use whose side rolled onto another face
         let mut off = Vec::new();
         for (rolled_on, edgeuse) in base.rolled_faces.iter().zip(base.edgeuses.iter()) {
-            if rolled_on.is_none() {
+            let Some(onto) = *rolled_on else {
                 continue;
-            }
+            };
             let Some(eu_id) = *edgeuse else {
                 return Err(invalid("rolled round without edgeuse"));
             };
             if let Some(face) = eu::face(this.target, eu_id)? {
-                off.push(face);
+                off.push((face, onto));
             }
         }
         rolled_off.push(off);
@@ -7816,8 +7817,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             }
         }
         for (j, faces) in rolled_off.iter().enumerate() {
-            for face in faces {
-                on_face.entry(*face).or_default().insert(j);
+            for &(face, _) in faces {
+                on_face.entry(face).or_default().insert(j);
             }
         }
         // band `b`'s run's ends and box, found once per band, not once per pair (#13611)
@@ -7842,9 +7843,10 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 let (Some(rails_a), Some(rails_b)) = (rails.get(a), rails.get(b)) else {
                     continue;
                 };
-                // a face a round rolled off is taken whole beside its edge: another round's rail
-                // on it beside the edge's interior is inside its band
-                for &face in rolled_off.get(b).map_or(&[][..], Vec::as_slice) {
+                // a face a round rolled off is taken on the rolled side of its edge: another
+                // round's rail on that side beside the edge's interior is inside its band
+                for &(face, rolled_on) in rolled_off.get(b).map_or(&[][..], Vec::as_slice) {
+                    let rolled_rail = rails_b.iter().find(|(fb, _, _)| *fb == rolled_on);
                     for (face_a, curve_a, kept_a) in rails_a.iter().filter(|(fa, _, _)| *fa == face)
                     {
                         let Some((curve_b, ivl_b, [q0, q1])) = edge_curves.get(b) else {
@@ -7863,6 +7865,23 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             let e = curve_b.evaluate_point(k, on.parameter)?;
                             if (e - *q0).length() <= tol || (e - *q1).length() <= tol {
                                 continue;
+                            }
+                            if let Some((_, curve_r, kept_r)) = rolled_rail {
+                                let drop_r = curve_r.drop_point(
+                                    k,
+                                    kept_r,
+                                    e,
+                                    None,
+                                    crate::math::BIG_DOUBLE,
+                                    None,
+                                    SolverOperation::Minimize,
+                                )?;
+                                if drop_r.success {
+                                    let r_pt = curve_r.evaluate_point(k, drop_r.parameter)?;
+                                    if (p - e).dot(r_pt - e) <= 0.0 {
+                                        continue;
+                                    }
+                                }
                             }
                             if !sample_off_face(k, self.target, *face_a, p)? {
                                 return Ok(false);
@@ -8276,7 +8295,10 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                         return Err(error);
                                     }
                                 };
-                                if inside && !sample_off_face(k, self.target, *face_a, p)? {
+                                if inside
+                                    && !sample_off_face(k, self.target, *face_a, p)?
+                                    && !opposing_face_side(k, self.target, *face_a, p, r, e)?
+                                {
                                     // Not the fork's (#21749): past a corner, where other
                                     // blended edges meet edge `b` at this end, the blends take
                                     // off only what neither side of the face keeps: the sample
@@ -8418,6 +8440,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                                 && (at_edge_b || from_rail < width - apart)
                                 && (p - e).length() < width
                                 && !sample_off_face(k, self.target, *face_a, p)?
+                                && !opposing_face_side(k, self.target, *face_a, p, r, e)?
                             {
                                 let is_corner = |q: crate::math::Point3| {
                                     corner_ends
@@ -8855,6 +8878,116 @@ fn sample_off_face(
         crate::query::face::p1::Point3dClassifyOptions::default(),
     )?;
     Ok(on.point_class() == PointClassType::Unknown)
+}
+
+/// Returns `true` when `p` lies on the opposite sheet/side of a wrapped/folded face from
+/// both `r` and `e` (`n(p)·n(r) <= 0` and `n(p)·n(e) <= 0`), consulting the face's definition `S`
+/// when present rather than an unproved fitted net.
+fn opposing_face_side(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    p: crate::math::Point3,
+    r: crate::math::Point3,
+    e: crate::math::Point3,
+) -> Result<bool> {
+    use crate::nurbs::knots::Side;
+    use crate::surface::procedural_blend::NetScope;
+    use crate::surface::surface::p2::SurfaceKind;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+
+    let Some(surface) = target.face(face)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let sweep = surface.procedural_sweep();
+    if sweep.is_none()
+        && !matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
+        && (surface.net_is_fitted() || surface.kept_sweep().is_some())
+    {
+        return Ok(false);
+    }
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let opts = DropPointOptions::default();
+    let unit_normal = |q: crate::math::Point3| -> Result<Option<crate::math::Vec3>> {
+        if let Some(sweep) = sweep {
+            let guess = surface.drop_point::<NoObject>(k, q, &domain, &opts)?;
+            if !guess.success {
+                return Ok(None);
+            }
+            let def = sweep.definition();
+            let mut uv = guess.result_uv;
+            let mut converged = false;
+            for _ in 0..24 {
+                let derivs = def.evaluate_definition(uv, 1, 1)?;
+                let (Some(s), Some(su), Some(sv)) = (
+                    derivs.first().and_then(|row| row.first()).copied(),
+                    derivs.get(1).and_then(|row| row.first()).copied(),
+                    derivs.first().and_then(|row| row.get(1)).copied(),
+                ) else {
+                    return Ok(None);
+                };
+                let res = s - q;
+                let g0 = res.dot(su);
+                let g1 = res.dot(sv);
+                let h00 = su.dot(su);
+                let h01 = su.dot(sv);
+                let h11 = sv.dot(sv);
+                let det = h00 * h11 - h01 * h01;
+                if !det.is_finite() || det.abs() <= crate::math::EFF_ZERO {
+                    return Ok(None);
+                }
+                let du = -(h11 * g0 - h01 * g1) / det;
+                let dv = -(h00 * g1 - h01 * g0) / det;
+                if !du.is_finite() || !dv.is_finite() {
+                    return Ok(None);
+                }
+                let next_u = (uv.x + du).clamp(domain.min.x, domain.max.x);
+                let next_v = (uv.y + dv).clamp(domain.min.y, domain.max.y);
+                let step = crate::math::Vec2::new(next_u - uv.x, next_v - uv.y).length();
+                uv = crate::geom::vector2d::Point2::new(next_u, next_v);
+                if step <= 1.0e-12 {
+                    converged = true;
+                    break;
+                }
+            }
+            if !converged {
+                return Ok(None);
+            }
+            let derivs = def.evaluate_definition(uv, 1, 1)?;
+            let (Some(su), Some(sv)) = (
+                derivs.get(1).and_then(|row| row.first()).copied(),
+                derivs.first().and_then(|row| row.get(1)).copied(),
+            ) else {
+                return Ok(None);
+            };
+            let n = su.cross(sv);
+            let len = n.length();
+            if !len.is_finite() || len <= crate::math::EFF_ZERO {
+                return Ok(None);
+            }
+            return Ok(Some(n * (1.0 / len)));
+        }
+        let _exact =
+            matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)).then(|| NetScope::exact(k));
+        let drop = surface.drop_point::<NoObject>(k, q, &domain, &opts)?;
+        if !drop.success {
+            return Ok(None);
+        }
+        let n = surface.evaluate_normal(k, drop.result_uv, Side::Left, Side::Left)?;
+        let len = n.length();
+        if !len.is_finite() || len <= crate::math::EFF_ZERO {
+            return Ok(None);
+        }
+        Ok(Some(n * (1.0 / len)))
+    };
+    let (Some(np), Some(nr), Some(ne)) = (unit_normal(p)?, unit_normal(r)?, unit_normal(e)?) else {
+        return Ok(false);
+    };
+    Ok(np.dot(nr) <= 0.0 && np.dot(ne) <= 0.0)
 }
 
 /// The box of a curve's control polygon when that holds the whole curve for certain: a
@@ -13093,5 +13226,91 @@ mod rails_fit_seam_tests {
         let mut ivl_bad = Extent1d::new();
         let _ = ivl_bad.set_min_max(f64::NAN, 1.0);
         assert!(distance_upper(e0, e1, f64::NAN, 0.0).is_none());
+    }
+
+    #[test]
+    fn opposing_face_side_distinguishes_opposite_cylinder_walls() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            5.0,
+            10.0,
+        )
+        .unwrap();
+        let cyl_face = b
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&fid| {
+                b.face(fid)
+                    .ok()
+                    .and_then(|f| f.surface.as_ref())
+                    .is_some_and(|s| {
+                        !matches!(s.kind(), crate::surface::surface::p2::SurfaceKind::Plane(_))
+                    })
+            })
+            .expect("cylinder lateral face");
+        let p_opp = Point3::new(-5.0, 0.0, 5.0);
+        let p_same = Point3::new(5.0, 0.0, 6.0);
+        let r_pt = Point3::new(5.0, 0.0, 5.0);
+        let e_pt = Point3::new(5.0, 0.0, 4.0);
+        assert!(opposing_face_side(&k, &b, cyl_face, p_opp, r_pt, e_pt).unwrap());
+        assert!(!opposing_face_side(&k, &b, cyl_face, p_same, r_pt, e_pt).unwrap());
+    }
+
+    #[test]
+    fn opposing_face_side_uses_definition_for_fitted_sweep_and_refuses_bare_fitted_net() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::geom::extent1d::Extent1d;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::procedural_sweep::ProceduralSweep;
+        use crate::surface::surface::Surface;
+
+        let k = Kernel::default();
+        let profile = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 10.0),
+        )
+        .unwrap();
+        let path = Ellipse::new_circle(
+            &k,
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent1d::from_min_max(0.0, 180.0),
+            5.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap()
+        .base;
+        let (sweep, net) =
+            ProceduralSweep::create_path_exact(&profile, &path, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        assert!(sweep.bound() > 0.0);
+
+        let mut surf = Surface::from(net);
+        surf.set_sweep_definition(sweep);
+        assert!(surf.net_is_fitted());
+        assert!(surf.procedural_sweep().is_some());
+
+        let mut b = Brep::new();
+        let shell = b.add_shell().unwrap();
+        let live_face = b.add_face(shell).unwrap();
+        b.face_mut(live_face).unwrap().surface = Some(surf.clone());
+
+        let p_opp = Point3::new(-5.0, 0.0, 5.0);
+        let p_same = Point3::new(5.0, 0.0, 6.0);
+        let r_pt = Point3::new(5.0, 0.0, 5.0);
+        let e_pt = Point3::new(5.0, 0.0, 4.0);
+        assert!(opposing_face_side(&k, &b, live_face, p_opp, r_pt, e_pt).unwrap());
+        assert!(!opposing_face_side(&k, &b, live_face, p_same, r_pt, e_pt).unwrap());
+
+        let fitted_copy = surf.clone_for_evaluation().unwrap();
+        assert!(fitted_copy.net_is_fitted());
+        assert!(fitted_copy.procedural_sweep().is_none());
+        let copy_face = b.add_face(shell).unwrap();
+        b.face_mut(copy_face).unwrap().surface = Some(fitted_copy);
+        assert!(!opposing_face_side(&k, &b, copy_face, p_opp, r_pt, e_pt).unwrap());
     }
 }
